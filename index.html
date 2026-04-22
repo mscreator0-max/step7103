@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>K8s DNS & FQDN 보안 시뮬레이터</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        svg * { transition: all 0.4s ease; }
+        .dimmed { opacity: 0.2; }
+        @keyframes pulse { 0% { r: 5; opacity: 1; } 100% { r: 15; opacity: 0; } }
+        .dns-pulse { animation: pulse 1.5s infinite; fill: #6366f1; }
+        .firewall-active { stroke: #ef4444; stroke-width: 5; stroke-dasharray: 5,5; animation: flow 1s linear infinite; }
+        @keyframes flow { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
+        .packet { filter: drop-shadow(0 0 5px rgba(0,0,0,0.2)); }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen flex items-center justify-center p-6 font-sans">
+
+    <div class="max-w-5xl w-full bg-white rounded-3xl shadow-2xl overflow-hidden border border-slate-200">
+        <div class="bg-slate-900 text-white p-6 flex justify-between items-center">
+            <div>
+                <h1 class="text-2xl font-bold">K8s DNS 해석 및 FQDN 시뮬레이터</h1>
+                <p class="text-slate-400 text-sm">네임스페이스 간 통신 원리와 보안 정책(NetworkPolicy)</p>
+            </div>
+            <div id="status-badge" class="px-4 py-2 bg-blue-500 rounded-full font-bold text-xs">DNS 대기 중</div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-6 p-6 bg-slate-50 border-b border-slate-200">
+            <div class="space-y-2">
+                <label class="text-xs font-bold text-slate-500 uppercase">1. 출발지 파드 위치</label>
+                <select id="src-ns" class="w-full p-2 border rounded-lg bg-white font-bold text-slate-700">
+                    <option value="2tier-ns">2tier-ns (내부)</option>
+                    <option value="default">default (외부)</option>
+                </select>
+            </div>
+            <div class="space-y-2">
+                <label class="text-xs font-bold text-slate-500 uppercase">2. 목적지 주소 입력</label>
+                <select id="target-addr" class="w-full p-2 border rounded-lg bg-white font-bold text-slate-700">
+                    <option value="short">mysql-db-2tier (짧은 이름)</option>
+                    <option value="fqdn">mysql-db-2tier.2tier-ns... (FQDN)</option>
+                </select>
+            </div>
+            <div class="flex flex-col justify-end">
+                <button onclick="simulate()" class="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg transition-all shadow-md active:scale-95">통신 시도 (Request)</button>
+            </div>
+        </div>
+
+        <div class="p-8 flex justify-center bg-white relative">
+            <svg width="800" height="400" viewBox="0 0 800 400">
+                <rect x="350" y="20" width="100" height="80" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="2" />
+                <text x="400" y="55" text-anchor="middle" font-size="14" font-weight="bold" fill="#4338ca">CoreDNS</text>
+                <circle id="dns-light" cx="400" cy="75" r="5" fill="#6366f1" />
+
+                <g id="ns-default">
+                    <rect x="50" y="150" width="220" height="200" rx="15" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="5,5" />
+                    <text x="65" y="175" fill="#94a3b8" font-size="12" font-weight="bold">Namespace: default</text>
+                    <rect id="pod-ext" x="90" y="210" width="140" height="80" rx="10" fill="#fff" stroke="#94a3b8" stroke-width="2" />
+                    <text x="160" y="255" text-anchor="middle" font-size="14" font-weight="bold" fill="#64748b">외부 Pod</text>
+                </g>
+
+                <g id="ns-2tier">
+                    <rect id="ns-border" x="430" y="150" width="320" height="200" rx="15" fill="#f0f9ff" stroke="#0ea5e9" stroke-width="2" />
+                    <text x="445" y="175" fill="#0ea5e9" font-size="12" font-weight="bold">Namespace: 2tier-ns</text>
+                    
+                    <rect id="pod-int" x="460" y="210" width="100" height="80" rx="10" fill="#fff" stroke="#0ea5e9" stroke-width="2" />
+                    <text x="510" y="255" text-anchor="middle" font-size="12" font-weight="bold" fill="#0369a1">WP Pod</text>
+
+                    <rect id="pod-db" x="620" y="210" width="100" height="80" rx="10" fill="#fff" stroke="#10b981" stroke-width="2" />
+                    <text x="670" y="255" text-anchor="middle" font-size="12" font-weight="bold" fill="#047857">MySQL DB</text>
+                    
+                    <line id="net-wall" x1="590" y1="160" x2="590" y2="340" stroke="#0ea5e9" stroke-width="2" opacity="0.3" />
+                </g>
+
+                <path id="path-dns" d="" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4,4" opacity="0"/>
+                <path id="path-traffic" d="" fill="none" stroke="#94a3b8" stroke-width="3" opacity="0"/>
+                
+                <text id="res-status" x="400" y="380" text-anchor="middle" font-weight="bold" font-size="16"></text>
+            </svg>
+            
+            <div class="absolute bottom-10 right-10 flex items-center gap-2 bg-slate-100 p-2 rounded-lg border">
+                <span class="text-xs font-bold text-slate-500">NetworkPolicy</span>
+                <button id="policy-toggle" onclick="togglePolicy()" class="w-12 h-6 bg-slate-300 rounded-full relative transition-colors">
+                    <div id="toggle-knob" class="absolute left-1 top-1 w-4 h-4 bg-white rounded-full transition-transform"></div>
+                </button>
+            </div>
+        </div>
+
+        <div id="log-board" class="bg-slate-900 p-6 font-mono text-sm text-indigo-300 min-h-[100px]">
+            <div class="text-slate-500">// 시스템 로그 대기 중...</div>
+        </div>
+    </div>
+
+    <script>
+        let policyActive = false;
+        
+        function togglePolicy() {
+            policyActive = !policyActive;
+            const btn = document.getElementById('policy-toggle');
+            const knob = document.getElementById('toggle-knob');
+            const wall = document.getElementById('net-wall');
+            
+            btn.classList.toggle('bg-blue-500', policyActive);
+            btn.classList.toggle('bg-slate-300', !policyActive);
+            knob.style.transform = policyActive ? 'translateX(24px)' : 'translateX(0)';
+            wall.classList.toggle('firewall-active', policyActive);
+            wall.style.opacity = policyActive ? '1' : '0.3';
+        }
+
+        function createPacket(x, y, color) {
+            const svg = document.querySelector('svg');
+            const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+            c.setAttribute("r", "6"); c.setAttribute("fill", color); c.setAttribute("cx", x); c.setAttribute("cy", y);
+            c.classList.add('packet'); svg.appendChild(c);
+            return c;
+        }
+
+        function simulate() {
+            const src = document.getElementById('src-ns').value;
+            const addr = document.getElementById('target-addr').value;
+            const log = document.getElementById('log-board');
+            const status = document.getElementById('status-badge');
+            const resText = document.getElementById('res-status');
+            
+            log.innerHTML = `<div class="text-yellow-400">$ kubectl exec pod -- curl ${addr === 'short' ? 'mysql-db-2tier' : 'mysql-db-2tier.2tier-ns.svc.cluster.local'}</div>`;
+            resText.textContent = "";
+            status.textContent = "DNS 해석 중...";
+            
+            const startX = src === 'default' ? 160 : 510;
+            const startY = 210;
+            
+            // 1. DNS Query 애니메이션
+            const p1 = createPacket(startX, startY, "#6366f1");
+            p1.animate([{cx:startX, cy:startY}, {cx:400, cy:100}], {duration:600, easing:'ease-out'}).onfinish = () => {
+                p1.remove();
+                document.getElementById('dns-light').classList.add('dns-pulse');
+                
+                setTimeout(() => {
+                    document.getElementById('dns-light').classList.remove('dns-pulse');
+                    
+                    let dnsSuccess = false;
+                    let resolvedAddr = "";
+                    
+                    if (addr === 'fqdn') {
+                        dnsSuccess = true;
+                        resolvedAddr = "10.96.100.20 (Resolved via FQDN)";
+                    } else {
+                        if (src === '2tier-ns') {
+                            dnsSuccess = true;
+                            resolvedAddr = "10.96.100.20 (Suffix added: .2tier-ns.svc.cluster.local)";
+                        } else {
+                            dnsSuccess = false;
+                        }
+                    }
+
+                    if (!dnsSuccess) {
+                        status.textContent = "DNS 에러";
+                        status.className = "px-4 py-2 bg-red-500 rounded-full font-bold text-xs";
+                        log.innerHTML += `<div class="text-red-500">Error: Could not resolve host (NXDOMAIN).</div>`;
+                        resText.textContent = "❌ 통신 실패: 목적지 주소를 찾을 수 없습니다.";
+                        resText.setAttribute('fill', '#ef4444');
+                    } else {
+                        log.innerHTML += `<div class="text-green-400">DNS Resolved: ${resolvedAddr}</div>`;
+                        
+                        // 2. Traffic 애니메이션
+                        const p2 = createPacket(startX, startY, "#10b981");
+                        const endX = 620;
+                        const targetY = 250;
+                        
+                        const anim = p2.animate([{cx:startX, cy:startY}, {cx:endX, cy:targetY}], {duration:800, easing:'linear'});
+                        
+                        anim.onupdate = () => {
+                            const currentX = parseFloat(p2.getAttribute('cx'));
+                            if (policyActive && src === 'default' && currentX > 580) {
+                                anim.pause();
+                                p2.setAttribute('fill', '#ef4444');
+                                status.textContent = "보안 차단";
+                                status.className = "px-4 py-2 bg-red-600 rounded-full font-bold text-xs";
+                                log.innerHTML += `<div class="text-red-500">Connection rejected by NetworkPolicy (Namespace Isolation).</div>`;
+                                resText.textContent = "🚫 통신 차단: 인가되지 않은 네임스페이스 접근입니다.";
+                                resText.setAttribute('fill', '#ef4444');
+                                setTimeout(() => p2.remove(), 500);
+                            }
+                        };
+
+                        anim.onfinish = () => {
+                            if (!policyActive || src === '2tier-ns') {
+                                status.textContent = "통신 성공";
+                                status.className = "px-4 py-2 bg-green-500 rounded-full font-bold text-xs";
+                                log.innerHTML += `<div class="text-green-400">Connection ESTABLISHED. HTTP 200 OK.</div>`;
+                                resText.textContent = "✅ 통신 성공: 2-Tier 계층 간 데이터 교환 완료.";
+                                resText.setAttribute('fill', '#10b981');
+                                p2.remove();
+                            }
+                        };
+                    }
+                }, 600);
+            };
+        }
+    </script>
+</body>
+</html>
